@@ -18,6 +18,14 @@ namespace SRExteriorCitiesPatcher
         [Tooltip("Set to true to remove all records already patched in the SREX patch hub (takes longer but will produce a cleaner patch). Only turn off if you know how to clean those in xEdit yourself.")]
         public bool checkPatches = true;
 
+        [SettingName("Fix city worldspace dialogue conditions")]
+        [Tooltip("Set to true to replace dialogue GetInWorldspace conditions that check a city worldspace (no longer used once the cities are moved to Tamriel) with GetInCurrentLoc on the matching city location")]
+        public bool fixWorldspaceConditions = true;
+
+        [SettingName("Forward cell locations")]
+        [Tooltip("Set to true to forward the location (XLCN) of Tamriel cells edited by SREX or its patches, keeping the last intentional change instead of whatever the winning plugin copied")]
+        public bool forwardCellLocations = true;
+
         [SettingName("PATCH MAKER ONLY: Enable navmesh modification")]
         [Tooltip("Set to true to make navmeshes edits. Recommended for patch makers only, will need a run in the CK")]
         public bool enableNavmeshEdit = false;

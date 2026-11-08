@@ -2,6 +2,8 @@
     "checkLO": true,
     "ignoreOcclusion": true,
     "checkPatches": true,
+    "fixWorldspaceConditions": true,
+    "forwardCellLocations": true,
     "enableNavmeshEdit": false,
     "moveNavmeshes": false,
     "debug": false

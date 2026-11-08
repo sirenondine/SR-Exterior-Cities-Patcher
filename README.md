@@ -77,6 +77,10 @@ BEFORE YOU START: Your load order should be ONLY the vanilla files (no CC!!!), t
 
 -checkPatches: Set to true to remove all records already patched in the SREX patch hub (takes longer but will produce a cleaner patch). Only turn off if you know how to clean those in xEdit yourself.
 
+-fixWorldspaceConditions: Set to true to replace dialogue GetInWorldspace conditions on a city worldspace (Whiterun, Solitude, Windhelm, Riften, Markarth) with GetInCurrentLoc on the matching city location, since the cities now live in Tamriel.
+
+-forwardCellLocations: Set to true to forward the location (XLCN) of Tamriel cells edited by SREX, its patches or this patch. The last plugin that intentionally changed the location (compared to what its own masters had) wins, so patches carrying an older copy of the cell don't revert it.
+
 -enableNavmeshEdit: PATCH MAKER ONLY: Enable navmesh modification. Recommended for patch makers only, will need a run in the CK"
 
 -moveNavmeshes:PATCH MAKER ONLY: move all SREX + patches navmeshes down to -30000 (experimental)

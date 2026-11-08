@@ -81,6 +81,182 @@ namespace SRExteriorCitiesPatcher
             FormKey.Factory("01A270:Skyrim.esm"), // Whiterun
             FormKey.Factory("016E02:Skyrim.esm"), // Markarth
         };
+        // City worldspace -> location used to replace GetInWorldspace conditions
+        private static readonly Dictionary<FormKey, IFormLinkGetter<ILocationGetter>> cityWorldspaceLocations = new()
+        {
+            { Skyrim.Worldspace.WhiterunWorld.FormKey, Skyrim.Location.WhiterunLocation },
+            { Skyrim.Worldspace.SolitudeWorld.FormKey, Skyrim.Location.SolitudeLocation },
+            { Skyrim.Worldspace.WindhelmWorld.FormKey, Skyrim.Location.WindhelmLocation },
+            { Skyrim.Worldspace.RiftenWorld.FormKey, Skyrim.Location.RiftenLocation },
+            { Skyrim.Worldspace.MarkarthWorld.FormKey, Skyrim.Location.MarkarthLocation },
+        };
+
+        // "Partial Form" record flag (CELL/WRLD): subrecords absent from the override are inherited, not cleared
+        private const int PartialFormFlag = 0x4000;
+
+
+        /**
+         * Returns the city location replacing a GetInWorldspace condition on a city worldspace, if any
+         */
+        private static IFormLinkGetter<ILocationGetter>? GetCityLocationForCondition(IConditionGetter condition)
+        {
+            if (condition.Data is not IGetInWorldspaceConditionDataGetter data) return null;
+            if (!data.WorldspaceOrList.UsesLink()) return null;
+
+            return cityWorldspaceLocations.TryGetValue(data.WorldspaceOrList.Link.FormKey, out var location) ? location : null;
+        }
+
+
+        /**
+         * Replaces dialogue GetInWorldspace(<city worldspace>) conditions with GetInCurrentLoc(<city location>),
+         * as the city worldspaces are no longer used once their content lives in Tamriel
+         */
+        internal static void FixWorldspaceConditions(IPatcherState<ISkyrimMod, ISkyrimModGetter> state, ILinkCache cache)
+        {
+            int nbConditions = 0;
+            int nbInfos = 0;
+
+            foreach (var infoContext in state.LoadOrder.PriorityOrder.DialogResponses().WinningContextOverrides(cache))
+            {
+                if (!infoContext.Record.Conditions.Any(c => GetCityLocationForCondition(c) is not null)) continue;
+
+                var info = infoContext.GetOrAddAsOverride(state.PatchMod);
+                nbInfos++;
+
+                foreach (var condition in info.Conditions)
+                {
+                    var location = GetCityLocationForCondition(condition);
+                    if (location is null || condition.Data is not IGetInWorldspaceConditionDataGetter oldData) continue;
+
+                    // Keep the comparison, flags and run on settings, only swap the function and its parameter
+                    var newData = new GetInCurrentLocConditionData()
+                    {
+                        RunOnType = oldData.RunOnType,
+                        RunOnTypeIndex = oldData.RunOnTypeIndex,
+                        FirstUnusedStringParameter = oldData.FirstUnusedStringParameter,
+                        SecondUnusedIntParameter = oldData.SecondUnusedIntParameter,
+                        SecondUnusedStringParameter = oldData.SecondUnusedStringParameter,
+                    };
+                    newData.Reference.SetTo(oldData.Reference);
+                    newData.Location.Link.SetTo(location.FormKey);
+
+                    condition.Data = newData;
+                    nbConditions++;
+
+                    if (Settings.debug)
+                        System.Console.WriteLine("     INFO " + info.FormKey + ": GetInWorldspace " + oldData.WorldspaceOrList.Link.FormKey + " -> GetInCurrentLoc " + location.FormKey);
+                }
+            }
+
+            System.Console.WriteLine("Replaced " + nbConditions + " GetInWorldspace conditions in " + nbInfos + " dialogue responses");
+        }
+
+
+        /**
+         * Forwards the location (XLCN) of Tamriel cells touched by SREX, its patches or this patch.
+         * Picks the last override that intentionally changed the location (differs from the value its own masters had),
+         * so a later plugin that merely carries an older copy of the cell doesn't revert it.
+         */
+        internal static void ForwardCellLocations(IPatcherState<ISkyrimMod, ISkyrimModGetter> state, ILinkCache cache)
+        {
+            var patchKey = state.PatchMod.ModKey;
+
+            // Cells already in the patch
+            Dictionary<FormKey, ICellGetter> patchCells = new();
+            foreach (var cell in state.PatchMod.EnumerateMajorRecords<ICellGetter>())
+                patchCells.TryAdd(cell.FormKey, cell);
+
+            // Candidate cells: edited by SREX, an SREX patch or this patch
+            HashSet<FormKey> candidates = new(patchCells.Keys);
+            foreach (var listing in state.LoadOrder.ListedOrder)
+            {
+                if (listing.Mod is null || listing.ModKey == patchKey) continue;
+                if (!listing.ModKey.Equals(srexMain) && !listing.ModKey.FileName.String.Contains("SREX AIO", StringComparison.Ordinal)) continue;
+
+                foreach (var cell in listing.Mod.EnumerateMajorRecords<ICellGetter>())
+                    candidates.Add(cell.FormKey);
+            }
+
+            Dictionary<ModKey, HashSet<ModKey>> mastersCache = new();
+            HashSet<ModKey> GetMasters(ModKey modKey)
+            {
+                if (mastersCache.TryGetValue(modKey, out var masters)) return masters;
+                masters = new();
+                if (state.LoadOrder.TryGetValue(modKey, out var listing) && listing.Mod is not null)
+                    masters.UnionWith(listing.Mod.ModHeader.MasterReferences.Select(m => m.Master));
+                mastersCache[modKey] = masters;
+                return masters;
+            }
+
+            // Location as stored by a cell record; null when a partial form omits it (= inherited, no change)
+            static bool HasOwnLocation(ICellGetter cell) =>
+                !cell.Location.IsNull || (cell.MajorRecordFlagsRaw & PartialFormFlag) == 0;
+
+            int nbForwarded = 0;
+
+            foreach (var tamrielCellContext in tamrielCellGrids.Values)
+            {
+                var formKey = tamrielCellContext.Record.FormKey;
+                if (!candidates.Contains(formKey)) continue;
+
+                // All overrides except this patch, in load order (origin first)
+                var chain = cache.ResolveAllSimpleContexts<ICellGetter>(formKey)
+                    .Where(c => c.ModKey != patchKey)
+                    .Reverse()
+                    .ToList();
+                if (chain.Count < 2) continue;
+
+                FormKey? intended = chain[0].Record.Location.FormKeyNullable; // last intentional location
+                FormKey? effective = intended;                                 // location the engine would end up with
+
+                for (int i = 1; i < chain.Count; i++)
+                {
+                    var record = chain[i].Record;
+                    if (!HasOwnLocation(record)) continue;
+
+                    var value = record.Location.FormKeyNullable;
+                    effective = value;
+
+                    // Value this plugin saw from its own masters (latest earlier override among them)
+                    var masters = GetMasters(chain[i].ModKey);
+                    FormKey? masterValue = null;
+                    bool masterFound = false;
+                    for (int j = i - 1; j >= 0 && !masterFound; j--)
+                    {
+                        if (!masters.Contains(chain[j].ModKey) || !HasOwnLocation(chain[j].Record)) continue;
+                        masterValue = chain[j].Record.Location.FormKeyNullable;
+                        masterFound = true;
+                    }
+
+                    if (!masterFound || value != masterValue)
+                        intended = value;
+                }
+
+                // What the patch currently ends up with for that cell
+                FormKey? current = effective;
+                if (patchCells.TryGetValue(formKey, out var patchCell) && HasOwnLocation(patchCell))
+                    current = patchCell.Location.FormKeyNullable;
+
+                if (current == intended) continue;
+
+                var cellState = tamrielCellContext.GetOrAddAsOverride(state.PatchMod);
+                if (cellState is null) continue;
+
+                if (intended is null)
+                    cellState.Location.Clear();
+                else
+                    cellState.Location.SetTo(intended.Value);
+
+                nbForwarded++;
+
+                if (Settings.debug)
+                    System.Console.WriteLine("     Cell " + formKey + " (" + cellState.EditorID + "): location " + current + " -> " + intended);
+            }
+
+            System.Console.WriteLine("Forwarded the location of " + nbForwarded + " cells");
+        }
+
+
         /**
          * Moves placed objects/NPCs/hazards from the city worldspace to the corresponding Tamriel cell
          */
@@ -885,7 +1061,25 @@ namespace SRExteriorCitiesPatcher
                     System.Console.WriteLine("Copied " + nbTotal + " Navmeshes into the Tamriel worldspace");
 
             }
-            
+
+
+            /* --------------------------------------------------- \
+            |            DIALOGUE CONDITIONS / LOCATIONS           |
+            \ --------------------------------------------------- */
+
+            if (Settings.fixWorldspaceConditions)
+            {
+                System.Console.WriteLine("Fixing city worldspace dialogue conditions...");
+                FixWorldspaceConditions(state, cache);
+            }
+
+            // After every pass that may add Tamriel cells to the patch
+            if (Settings.forwardCellLocations)
+            {
+                System.Console.WriteLine("Forwarding cell locations...");
+                ForwardCellLocations(state, cache);
+            }
+
 
             System.Console.WriteLine("All done patching!");
 
