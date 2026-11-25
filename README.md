@@ -81,6 +81,10 @@ BEFORE YOU START: Your load order should be ONLY the vanilla files (no CC!!!), t
 
 -forwardCellLocations: Set to true to forward the location (XLCN) of Tamriel cells edited by SREX, its patches or this patch. The last plugin that intentionally changed the location (compared to what its own masters had) wins, so patches carrying an older copy of the cell don't revert it.
 
+-disableTamrielDuplicates: Some mods place a copy of their city objects in Tamriel at the same spot (e.g. Missives boards). Once the city object is moved into Tamriel both show up, so this disables the mod's Tamriel copy. Pairs a SREX patch already handles are left alone.
+
+-duplicateDistance: How close (in game units) the Tamriel copy must be to the moved city object, at either its current or its original position, to count as a duplicate (default 512).
+
 -enableNavmeshEdit: PATCH MAKER ONLY: Enable navmesh modification. Recommended for patch makers only, will need a run in the CK"
 
 -moveNavmeshes:PATCH MAKER ONLY: move all SREX + patches navmeshes down to -30000 (experimental)

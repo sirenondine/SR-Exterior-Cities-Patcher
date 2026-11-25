@@ -359,6 +359,111 @@ namespace SRExteriorCitiesPatcher
         }
 
 
+        // Mod-added Tamriel objects, by base, that may be a mod's stand-in for one of its city objects
+        internal static Dictionary<FormKey, List<IModContext<ISkyrimMod, ISkyrimModGetter, IPlacedObject, IPlacedObjectGetter>>> tamrielModObjectsByBase = new();
+
+        private const int InitiallyDisabledFlag = 0x800;
+
+        internal static void IndexTamrielModObject(IModContext<ISkyrimMod, ISkyrimModGetter, IPlacedObject, IPlacedObjectGetter> placed)
+        {
+            var record = placed.Record;
+
+            // Vanilla Tamriel copies of city objects are SREX's own business
+            if (vanillaModKeys.Contains(record.FormKey.ModKey)) return;
+            if (record.IsDeleted || (record.MajorRecordFlagsRaw & InitiallyDisabledFlag) != 0) return;
+            if (record.Placement is null) return;
+
+            if (!placed.TryGetParentSimpleContext<IWorldspaceGetter>(out var worldspace) || worldspace.Record is null) return;
+            if (!worldspace.Record.FormKey.Equals(Skyrim.Worldspace.Tamriel.FormKey)) return;
+
+            if (!tamrielModObjectsByBase.TryGetValue(record.Base.FormKey, out var list))
+            {
+                list = new();
+                tamrielModObjectsByBase[record.Base.FormKey] = list;
+            }
+            list.Add(placed);
+        }
+
+        internal static void MoveObject(IPatcherState<ISkyrimMod, ISkyrimModGetter> state,
+                                        IModContext<ISkyrimMod, ISkyrimModGetter, IPlacedObject, IPlacedObjectGetter> placed,
+                                        List<IModContext<ISkyrimMod, ISkyrimModGetter, IPlacedObject, IPlacedObjectGetter>> movedObjects)
+        {
+            int before = nbTotal;
+            DoSimpleMove(state, placed);
+            if (nbTotal > before) movedObjects.Add(placed);
+        }
+
+        private static bool IsSrexPlugin(ModKey modKey) =>
+            modKey.Equals(srexMain) || modKey.FileName.String.Contains("SREX AIO", StringComparison.Ordinal);
+
+        private static float Distance(P3Float a, P3Float b)
+        {
+            float dx = a.X - b.X, dy = a.Y - b.Y, dz = a.Z - b.Z;
+            return MathF.Sqrt(dx * dx + dy * dy + dz * dz);
+        }
+
+        /**
+         * Some mods (e.g. Missives) place a copy of their city objects in Tamriel, at the same spot.
+         * Once SREX moves the city object into Tamriel both show up, so disable the mod's Tamriel copy.
+         */
+        internal static int DisableTamrielDuplicates(IPatcherState<ISkyrimMod, ISkyrimModGetter> state,
+                                                     ILinkCache cache,
+                                                     List<IModContext<ISkyrimMod, ISkyrimModGetter, IPlacedObject, IPlacedObjectGetter>> movedObjects)
+        {
+            HashSet<FormKey> disabled = new();
+
+            foreach (var moved in movedObjects)
+            {
+                var record = moved.Record;
+                if (record.Placement is null) continue;
+                if (!tamrielModObjectsByBase.TryGetValue(record.Base.FormKey, out var candidates)) continue;
+
+                // A SREX patch handling the city object already decided which copy stays
+                var allContexts = cache.ResolveAllSimpleContexts<IPlacedObjectGetter>(record.FormKey).ToList();
+                if (allContexts.Any(c => IsSrexPlugin(c.ModKey))) continue;
+
+                // Compare against the current position and the one the defining mod gave it,
+                // since a later patch may have moved the city object away from the mod's Tamriel copy
+                List<P3Float> positions = new() { record.Placement.Position };
+                var origin = allContexts.LastOrDefault();
+                if (origin?.Record.Placement is not null)
+                    positions.Add(origin.Record.Placement.Position);
+
+                IModContext<ISkyrimMod, ISkyrimModGetter, IPlacedObject, IPlacedObjectGetter>? best = null;
+                float bestDistance = float.MaxValue;
+                foreach (var candidate in candidates)
+                {
+                    // Only the moved object's own mod placing a copy counts as a duplicate
+                    if (!candidate.Record.FormKey.ModKey.Equals(record.FormKey.ModKey)) continue;
+                    if (disabled.Contains(candidate.Record.FormKey)) continue;
+
+                    // Leave it to SREX or its patches if they already handle it
+                    var candidateContexts = cache.ResolveAllSimpleContexts<IPlacedObjectGetter>(candidate.Record.FormKey).ToList();
+                    if (candidateContexts.Count == 0 || candidateContexts.Any(c => IsSrexPlugin(c.ModKey))) continue;
+                    var winner = candidateContexts[0];
+                    if (winner.Record.IsDeleted || (winner.Record.MajorRecordFlagsRaw & InitiallyDisabledFlag) != 0) continue;
+
+                    float d = positions.Min(p => Distance(p, candidate.Record.Placement!.Position));
+                    if (d <= Settings.duplicateDistance && d < bestDistance)
+                    {
+                        best = candidate;
+                        bestDistance = d;
+                    }
+                }
+
+                if (best is null) continue;
+
+                var duplicate = best.GetOrAddAsOverride(state.PatchMod);
+                duplicate.Disable(IPlaced.DisableType.SafeDisable);
+                disabled.Add(best.Record.FormKey);
+
+                System.Console.WriteLine("    Disabled Tamriel duplicate " + best.Record.FormKey + " of moved " + record.FormKey + " (" + bestDistance.ToString("0") + " units apart)");
+            }
+
+            return disabled.Count;
+        }
+
+
         /**
          * Alters the door placement, flags and enableparent accordingly
          */
@@ -769,8 +874,13 @@ namespace SRExteriorCitiesPatcher
 
             /// OBJECTS
             System.Console.WriteLine("Moving objects...");
+            List<IModContext<ISkyrimMod, ISkyrimModGetter, IPlacedObject, IPlacedObjectGetter>> movedObjects = new();
             foreach (var placed in loadOrderToConsiderForObjects)
             {
+                // Remember mod-added Tamriel objects that may be stand-ins for city objects
+                if (Settings.disableTamrielDuplicates)
+                    IndexTamrielModObject(placed);
+
                 // Ignore occlusion planes
                 if (Settings.ignoreOcclusion && placed.Record.Base.FormKey.Equals(Skyrim.Static.PlaneMarker.FormKey))
                 {
@@ -795,7 +905,7 @@ namespace SRExteriorCitiesPatcher
                     else
                     {
                         // Move
-                        DoSimpleMove(state, placed);
+                        MoveObject(state, placed, movedObjects);
                     }
                 }
                 // Else if the winning mod is Vanilla (aka modified by another mod)
@@ -807,11 +917,18 @@ namespace SRExteriorCitiesPatcher
                 else
                 {
                     // Move it
-                    DoSimpleMove(state, placed);
+                    MoveObject(state, placed, movedObjects);
                 }
             }
             System.Console.WriteLine("All done moving objects!");
             System.Console.WriteLine("Moved " + nbTotal + " objects (" + nbPersistTotal + " persistent + " + nbTempTotal + " temporary objects)");
+
+            if (Settings.disableTamrielDuplicates)
+            {
+                System.Console.WriteLine("Disabling Tamriel duplicates of moved objects...");
+                int nbDisabled = DisableTamrielDuplicates(state, cache, movedObjects);
+                System.Console.WriteLine("Disabled " + nbDisabled + " Tamriel duplicates");
+            }
 
             // Reset counters
             nbTotal = 0;

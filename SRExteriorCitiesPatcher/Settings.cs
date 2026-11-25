@@ -26,6 +26,14 @@ namespace SRExteriorCitiesPatcher
         [Tooltip("Set to true to forward the location (XLCN) of Tamriel cells edited by SREX or its patches, keeping the last intentional change instead of whatever the winning plugin copied")]
         public bool forwardCellLocations = true;
 
+        [SettingName("Disable Tamriel duplicates of moved objects")]
+        [Tooltip("Set to true to disable an object a mod placed in Tamriel as a stand-in for one of its own city objects (e.g. Missives boards), once the city object is moved onto it")]
+        public bool disableTamrielDuplicates = true;
+
+        [SettingName("Tamriel duplicate max distance")]
+        [Tooltip("How close (in game units) a mod's Tamriel object must be to its moved city object, at either its current or original position, to count as a duplicate")]
+        public float duplicateDistance = 512f;
+
         [SettingName("PATCH MAKER ONLY: Enable navmesh modification")]
         [Tooltip("Set to true to make navmeshes edits. Recommended for patch makers only, will need a run in the CK")]
         public bool enableNavmeshEdit = false;

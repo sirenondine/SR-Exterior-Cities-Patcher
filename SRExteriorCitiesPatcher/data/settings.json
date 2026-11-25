@@ -4,6 +4,8 @@
     "checkPatches": true,
     "fixWorldspaceConditions": true,
     "forwardCellLocations": true,
+    "disableTamrielDuplicates": true,
+    "duplicateDistance": 512,
     "enableNavmeshEdit": false,
     "moveNavmeshes": false,
     "debug": false
