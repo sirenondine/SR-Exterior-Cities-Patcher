@@ -18,8 +18,8 @@ namespace SRExteriorCitiesPatcher
         [Tooltip("Set to true to remove all records already patched in the SREX patch hub (takes longer but will produce a cleaner patch). Only turn off if you know how to clean those in xEdit yourself.")]
         public bool checkPatches = true;
 
-        [SettingName("Fix city worldspace dialogue and package conditions")]
-        [Tooltip("Set to true to replace dialogue and AI package GetInWorldspace conditions that check a city worldspace (no longer used once the cities are moved to Tamriel) with GetInCurrentLoc on the matching city location")]
+        [SettingName("Fix city worldspace conditions")]
+        [Tooltip("Set to true to replace GetInWorldspace conditions (dialogue, AI packages, quests, scenes, music tracks, perks, spells and other condition-bearing records) that check a city worldspace (no longer used once the cities are moved to Tamriel) with GetInCurrentLoc on the matching city location")]
         public bool fixWorldspaceConditions = true;
 
         [SettingName("Forward cell locations")]

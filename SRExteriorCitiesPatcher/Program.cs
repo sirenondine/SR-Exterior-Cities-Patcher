@@ -377,7 +377,133 @@ namespace SRExteriorCitiesPatcher
             }
 
             System.Console.WriteLine("Replaced " + nbConditions + " GetInWorldspace conditions in " + nbPackages + " packages (" + nbRebuilt + " rebuilt over SREX)");
+
+            // Every other record type that carries conditions, wherever they sit in the record
+            int nbOther = 0;
+            nbConditions = 0;
+            void Count((int records, int conditions) result) { nbOther += result.records; nbConditions += result.conditions; }
+
+            Count(FixConditionsOfType<IQuest, IQuestGetter>(state, "QUST"));
+            Count(FixConditionsOfType<IScene, ISceneGetter>(state, "SCEN"));
+            Count(FixConditionsOfType<IMusicTrack, IMusicTrackGetter>(state, "MUST"));
+            Count(FixConditionsOfType<IPerk, IPerkGetter>(state, "PERK"));
+            Count(FixConditionsOfType<IMagicEffect, IMagicEffectGetter>(state, "MGEF"));
+            Count(FixConditionsOfType<ISpell, ISpellGetter>(state, "SPEL"));
+            Count(FixConditionsOfType<IObjectEffect, IObjectEffectGetter>(state, "ENCH"));
+            Count(FixConditionsOfType<IIngestible, IIngestibleGetter>(state, "ALCH"));
+            Count(FixConditionsOfType<IScroll, IScrollGetter>(state, "SCRL"));
+            Count(FixConditionsOfType<IIdleAnimation, IIdleAnimationGetter>(state, "IDLE"));
+            Count(FixConditionsOfType<ILoadScreen, ILoadScreenGetter>(state, "LSCR"));
+            Count(FixConditionsOfType<IConstructibleObject, IConstructibleObjectGetter>(state, "COBJ"));
+            Count(FixConditionsOfType<IStoryManagerQuestNode, IStoryManagerQuestNodeGetter>(state, "SMQN"));
+            Count(FixConditionsOfType<IStoryManagerBranchNode, IStoryManagerBranchNodeGetter>(state, "SMBN"));
+            Count(FixConditionsOfType<IStoryManagerEventNode, IStoryManagerEventNodeGetter>(state, "SMEN"));
+            Count(FixConditionsOfType<IFaction, IFactionGetter>(state, "FACT"));
+            Count(FixConditionsOfType<ICameraPath, ICameraPathGetter>(state, "CPTH"));
+
+            System.Console.WriteLine("Replaced " + nbConditions + " GetInWorldspace conditions in " + nbOther + " other records (quests, scenes, music...)");
         }
+
+
+        /**
+         * Finds the winning records of one type that link a city worldspace, and swaps the city worldspace
+         * conditions found anywhere inside them. Records SREX or its patches win are left to them.
+         * Returns (records patched, conditions replaced).
+         */
+        private static (int records, int conditions) FixConditionsOfType<TMajor, TGetter>(IPatcherState<ISkyrimMod, ISkyrimModGetter> state, string typeLabel)
+            where TMajor : class, ISkyrimMajorRecord, TGetter
+            where TGetter : class, ISkyrimMajorRecordGetter
+        {
+            int nbRecords = 0;
+            int nbConditions = 0;
+
+            // Read FormKeys from the record headers, then each record on its own, so one unparseable record doesn't stop the rest
+            HashSet<FormKey> formKeys = new();
+            foreach (var listing in state.LoadOrder.PriorityOrder)
+            {
+                if (listing.Mod is null) continue;
+                formKeys.UnionWith(listing.Mod.GetTopLevelGroup<TGetter>().FormKeys);
+            }
+
+            foreach (var formKey in formKeys)
+            {
+                string label = typeLabel + " " + formKey;
+                try
+                {
+                    if (!state.LinkCache.TryResolveContext<TMajor, TGetter>(formKey, out var context)) continue;
+                    if (IsSrexPlugin(context.ModKey)) continue;
+                    if (!context.Record.EnumerateFormLinks().Any(l => cityWorldspaceLocations.ContainsKey(l.FormKey))) continue;
+
+                    // The link may be a script property or a list entry rather than a condition: check on a scratch copy first
+                    if (ReplaceConditionsDeep(context.Record.DeepCopy(), null) == 0) continue;
+
+                    var record = context.GetOrAddAsOverride(state.PatchMod);
+                    label += " (" + record.EditorID + ")";
+                    nbConditions += ReplaceConditionsDeep(record, label);
+                    nbRecords++;
+                }
+                catch (Exception ex)
+                {
+                    System.Console.WriteLine("     Skipped unreadable " + label + ": " + ex.Message);
+                }
+            }
+
+            return (nbRecords, nbConditions);
+        }
+
+
+        /**
+         * Walks a record (its Skyrim sub-objects and lists) and swaps city worldspace conditions in every condition list found
+         */
+        private static int ReplaceConditionsDeep(object? obj, string? label) =>
+            ReplaceConditionsDeep(obj, label, new HashSet<object>(ReferenceEqualityComparer.Instance));
+
+        private static int ReplaceConditionsDeep(object? obj, string? label, HashSet<object> seen)
+        {
+            if (obj is null || obj is string) return 0;
+
+            var type = obj.GetType();
+            if (type.IsPrimitive || type.IsEnum || type.IsValueType) return 0;
+            if (!seen.Add(obj)) return 0;
+
+            if (obj is IList<Condition> conditions)
+                return ReplaceWorldspaceConditions(conditions, label);
+
+            if (obj is System.Collections.IEnumerable items)
+            {
+                // Only lists of Skyrim objects (skip byte buffers, strings lists...)
+                var elementType = type.GetInterfaces()
+                    .FirstOrDefault(i => i.IsGenericType && i.GetGenericTypeDefinition() == typeof(IEnumerable<>))
+                    ?.GetGenericArguments()[0];
+                if (elementType is null || !IsSkyrimType(elementType)) return 0;
+
+                int total = 0;
+                foreach (var item in items)
+                    total += ReplaceConditionsDeep(item, label, seen);
+                return total;
+            }
+
+            if (!IsSkyrimType(type)) return 0;
+
+            int nbReplaced = 0;
+            foreach (var property in type.GetProperties(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance))
+            {
+                if (!property.CanRead || property.GetIndexParameters().Length > 0) continue;
+
+                var propertyType = property.PropertyType;
+                if (propertyType.IsValueType || propertyType == typeof(string)) continue;
+
+                object? value;
+                try { value = property.GetValue(obj); }
+                catch (Exception) { continue; }
+
+                nbReplaced += ReplaceConditionsDeep(value, label, seen);
+            }
+            return nbReplaced;
+        }
+
+        private static bool IsSkyrimType(Type type) =>
+            type.Namespace == "Mutagen.Bethesda.Skyrim" && !typeof(IFormLinkGetter).IsAssignableFrom(type);
 
 
         /**
