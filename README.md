@@ -77,7 +77,7 @@ BEFORE YOU START: Your load order should be ONLY the vanilla files (no CC!!!), t
 
 -checkPatches: Set to true to remove all records already patched in the SREX patch hub (takes longer but will produce a cleaner patch). Only turn off if you know how to clean those in xEdit yourself.
 
--fixWorldspaceConditions: Set to true to replace dialogue and AI package GetInWorldspace conditions on a city worldspace (Whiterun, Solitude, Windhelm, Riften, Markarth) with GetInCurrentLoc on the matching city location, since the cities now live in Tamriel.
+-fixWorldspaceConditions: Set to true to replace dialogue and AI package GetInWorldspace conditions on a city worldspace (Whiterun, Solitude, Windhelm, Riften, Markarth) with GetInCurrentLoc on the matching city location, since the cities now live in Tamriel. When SREX or one of its patches wins such a record with an older copy that drops another mod's edits (a mod it doesn't have as master), the record is rebuilt from that mod's version with the same swap, as long as SREX's own change is only that swap.
 
 -forwardCellLocations: Set to true to forward the location (XLCN) of Tamriel cells edited by SREX, its patches or this patch. The last plugin that intentionally changed the location (compared to what its own masters had) wins, so patches carrying an older copy of the cell don't revert it.
 

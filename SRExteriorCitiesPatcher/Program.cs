@@ -109,9 +109,9 @@ namespace SRExteriorCitiesPatcher
 
         /**
          * Swaps GetInWorldspace(<city worldspace>) conditions for GetInCurrentLoc(<city location>) in place.
-         * Returns the number of conditions replaced.
+         * Returns the number of conditions replaced. A null label keeps it quiet in debug mode.
          */
-        private static int ReplaceWorldspaceConditions(IList<Condition> conditions, string recordLabel)
+        private static int ReplaceWorldspaceConditions(IList<Condition> conditions, string? recordLabel)
         {
             int nbReplaced = 0;
 
@@ -135,11 +135,138 @@ namespace SRExteriorCitiesPatcher
                 condition.Data = newData;
                 nbReplaced++;
 
-                if (Settings.debug)
+                if (Settings.debug && recordLabel is not null)
                     System.Console.WriteLine("     " + recordLabel + ": GetInWorldspace " + oldData.WorldspaceOrList.Link.FormKey + " -> GetInCurrentLoc " + location.FormKey);
             }
 
             return nbReplaced;
+        }
+
+        private static bool HasCityWorldspaceCondition(IReadOnlyList<IConditionGetter> conditions) =>
+            conditions.Any(c => GetCityLocationForCondition(c) is not null);
+
+        // Compares conditions ignoring their unused parameters, which often hold leftover junk from the editors
+        private static bool ConditionsEqual(IReadOnlyList<IConditionGetter> a, IReadOnlyList<IConditionGetter> b)
+        {
+            if (a.Count != b.Count) return false;
+
+            static Condition Normalized(IConditionGetter condition)
+            {
+                var copy = condition.DeepCopy();
+
+                // Each condition function's data type declares its own unused parameters
+                var dataType = copy.Data.GetType();
+                dataType.GetProperty("FirstUnusedStringParameter")?.SetValue(copy.Data, null);
+                dataType.GetProperty("SecondUnusedStringParameter")?.SetValue(copy.Data, null);
+                foreach (var name in new[] { "FirstUnusedIntParameter", "SecondUnusedIntParameter" })
+                {
+                    var unusedInt = dataType.GetProperty(name);
+                    if (unusedInt is not null && unusedInt.PropertyType == typeof(int))
+                        unusedInt.SetValue(copy.Data, 0);
+                }
+                return copy;
+            }
+
+            return a.Zip(b).All(pair => Normalized(pair.First).Equals(Normalized(pair.Second)));
+        }
+
+        private static HashSet<ModKey> GetMasters(IPatcherState<ISkyrimMod, ISkyrimModGetter> state, ModKey modKey)
+        {
+            if (!state.LoadOrder.TryGetValue(modKey, out var listing) || listing.Mod is null) return new();
+            return listing.Mod.ModHeader.MasterReferences.Select(m => m.Master).ToHashSet();
+        }
+
+
+        /**
+         * One plugin's copy of a record, for RebuildOverSrex. Record is null when Mutagen can't parse that copy.
+         */
+        private record RecordCopy<TMajor, TGetter>(ModKey ModKey, TGetter? Record, Func<TMajor> AddOverride)
+            where TGetter : class;
+
+
+        /**
+         * SREX (or a SREX patch) wins a record it only touched to swap city worldspace conditions, but it carries
+         * an older copy that drops a mod's edits (a mod it doesn't have as master). Rebuild the record from the
+         * mod's version and redo the swap. Only done when the SREX change is exactly that swap, else it's reported.
+         * copies: every plugin's copy, winner first. Returns the number of conditions replaced, or -1 when nothing was done.
+         */
+        private static int RebuildOverSrex<TMajor, TGetter>(IPatcherState<ISkyrimMod, ISkyrimModGetter> state,
+                                                            IReadOnlyList<RecordCopy<TMajor, TGetter>> copies,
+                                                            Func<TGetter, IReadOnlyList<IConditionGetter>> getConditions,
+                                                            Func<TMajor, IList<Condition>> conditionsOf,
+                                                            string label)
+            where TMajor : class, TGetter
+            where TGetter : class
+        {
+            if (copies.Count < 2) return -1;
+
+            var winner = copies[0];
+            if (!IsSrexPlugin(winner.ModKey)) return -1;
+
+            // The mod edit SREX's copy may be dropping
+            var modCopy = copies.FirstOrDefault(c => !IsSrexPlugin(c.ModKey));
+            if (modCopy is null || modCopy.Record is null || vanillaModKeys.Contains(modCopy.ModKey)) return -1;
+            if (!HasCityWorldspaceCondition(getConditions(modCopy.Record))) return -1;
+
+            // A SREX plugin mastering the mod already carries its edits
+            var masters = GetMasters(state, winner.ModKey);
+            if (masters.Contains(modCopy.ModKey)) return -1;
+
+            // The version the SREX plugin was made from
+            var baseCopy = copies.Skip(1).FirstOrDefault(c => masters.Contains(c.ModKey));
+            if (baseCopy is null || baseCopy.Record is null) return -1;
+
+            if (winner.Record is null)
+            {
+                // Can't compare, but SREX only overrides dialogue and packages for this swap
+                System.Console.WriteLine("     " + label + ": can't read " + winner.ModKey + "'s copy, assuming it only swaps the worldspace conditions");
+            }
+            else
+            {
+                var expected = getConditions(baseCopy.Record).Select(c => c.DeepCopy()).ToList();
+                ReplaceWorldspaceConditions(expected, null);
+                if (!ConditionsEqual(expected, getConditions(winner.Record)))
+                {
+                    System.Console.WriteLine("     " + label + ": " + winner.ModKey + " changes more than the worldspace conditions, so " +
+                        modCopy.ModKey + "'s edits stay overwritten. Load " + modCopy.ModKey + " after it or patch this record by hand.");
+                    return -1;
+                }
+            }
+
+            var record = modCopy.AddOverride();
+            int nbReplaced = ReplaceWorldspaceConditions(conditionsOf(record), label);
+
+            System.Console.WriteLine("     " + label + ": rebuilt from " + modCopy.ModKey + " over " + winner.ModKey);
+
+            return nbReplaced;
+        }
+
+
+        /**
+         * Every plugin's copy of a package, winner first, read one by one so an unparseable copy doesn't hide the others
+         */
+        private static List<RecordCopy<IPackage, IPackageGetter>> GetPackageCopies(IPatcherState<ISkyrimMod, ISkyrimModGetter> state, FormKey formKey)
+        {
+            List<RecordCopy<IPackage, IPackageGetter>> copies = new();
+            foreach (var listing in state.LoadOrder.PriorityOrder)
+            {
+                if (listing.Mod is null || !listing.Mod.Packages.ContainsKey(formKey)) continue;
+
+                IPackageGetter? record = null;
+                try
+                {
+                    record = listing.Mod.Packages[formKey];
+                    _ = record.Conditions.Count;
+                }
+                catch (Exception)
+                {
+                    record = null;
+                }
+
+                var captured = record;
+                copies.Add(new(listing.ModKey, record, () => state.PatchMod.Packages.GetOrAddAsOverride(captured!)));
+            }
+            return copies;
         }
 
 
@@ -151,19 +278,44 @@ namespace SRExteriorCitiesPatcher
         {
             int nbConditions = 0;
             int nbInfos = 0;
+            int nbRebuilt = 0;
 
             foreach (var infoContext in state.LoadOrder.PriorityOrder.DialogResponses().WinningContextOverrides(cache))
             {
-                if (!infoContext.Record.Conditions.Any(c => GetCityLocationForCondition(c) is not null)) continue;
+                if (!HasCityWorldspaceCondition(infoContext.Record.Conditions)) continue;
 
                 var info = infoContext.GetOrAddAsOverride(state.PatchMod);
                 nbInfos++;
                 nbConditions += ReplaceWorldspaceConditions(info.Conditions, "INFO " + info.FormKey);
             }
 
-            System.Console.WriteLine("Replaced " + nbConditions + " GetInWorldspace conditions in " + nbInfos + " dialogue responses");
+            // Records SREX or its patches win while carrying an older copy
+            var srexMods = state.LoadOrder.PriorityOrder
+                .Where(l => l.Mod is not null && IsSrexPlugin(l.ModKey))
+                .Select(l => l.Mod!)
+                .ToList();
+
+            HashSet<FormKey> srexInfoKeys = new();
+            foreach (var mod in srexMods)
+                srexInfoKeys.UnionWith(mod.EnumerateMajorRecords<IDialogResponsesGetter>().Select(r => r.FormKey));
+
+            foreach (var formKey in srexInfoKeys)
+            {
+                var copies = state.LinkCache.ResolveAllContexts<IDialogResponses, IDialogResponsesGetter>(formKey)
+                    .Select(c => new RecordCopy<IDialogResponses, IDialogResponsesGetter>(c.ModKey, c.Record, () => c.GetOrAddAsOverride(state.PatchMod)))
+                    .ToList();
+                int replaced = RebuildOverSrex(state, copies, r => r.Conditions, r => r.Conditions, "INFO " + formKey);
+                if (replaced < 0) continue;
+
+                nbInfos++;
+                nbRebuilt++;
+                nbConditions += replaced;
+            }
+
+            System.Console.WriteLine("Replaced " + nbConditions + " GetInWorldspace conditions in " + nbInfos + " dialogue responses (" + nbRebuilt + " rebuilt over SREX)");
 
             nbConditions = 0;
+            nbRebuilt = 0;
             int nbPackages = 0;
 
             // Some plugins ship packages Mutagen can't parse (e.g. a PKCU count mismatch), which would abort a
@@ -177,10 +329,42 @@ namespace SRExteriorCitiesPatcher
 
             foreach (var formKey in packageKeys)
             {
+                IModContext<ISkyrimMod, ISkyrimModGetter, IPackage, IPackageGetter>? packageContext = null;
                 try
                 {
-                    if (!state.LinkCache.TryResolveContext<IPackage, IPackageGetter>(formKey, out var packageContext)) continue;
-                    if (!packageContext.Record.Conditions.Any(c => GetCityLocationForCondition(c) is not null)) continue;
+                    state.LinkCache.TryResolveContext<IPackage, IPackageGetter>(formKey, out packageContext);
+                }
+                catch (Exception)
+                {
+                    packageContext = null;
+                }
+
+                // SREX winning, or a winner Mutagen can't read: look at each plugin's copy
+                if (packageContext is null || IsSrexPlugin(packageContext.ModKey))
+                {
+                    var copies = GetPackageCopies(state, formKey);
+                    if (copies.Count == 0) continue;
+
+                    if (!IsSrexPlugin(copies[0].ModKey))
+                    {
+                        if (copies[0].Record is null)
+                            System.Console.WriteLine("     Skipped unreadable package " + formKey + " in " + copies[0].ModKey);
+                        continue;
+                    }
+
+                    var name = copies.Select(c => c.Record?.EditorID).FirstOrDefault(e => e is not null);
+                    int replaced = RebuildOverSrex(state, copies, r => r.Conditions, r => r.Conditions, "PACK " + formKey + " (" + name + ")");
+                    if (replaced < 0) continue;
+
+                    nbPackages++;
+                    nbRebuilt++;
+                    nbConditions += replaced;
+                    continue;
+                }
+
+                try
+                {
+                    if (!HasCityWorldspaceCondition(packageContext.Record.Conditions)) continue;
 
                     var package = packageContext.GetOrAddAsOverride(state.PatchMod);
                     nbPackages++;
@@ -188,11 +372,11 @@ namespace SRExteriorCitiesPatcher
                 }
                 catch (Exception ex)
                 {
-                    System.Console.WriteLine("     Skipped unreadable package " + formKey + ": " + ex.Message);
+                    System.Console.WriteLine("     Skipped unreadable package " + formKey + " in " + packageContext.ModKey + ": " + ex.Message);
                 }
             }
 
-            System.Console.WriteLine("Replaced " + nbConditions + " GetInWorldspace conditions in " + nbPackages + " packages");
+            System.Console.WriteLine("Replaced " + nbConditions + " GetInWorldspace conditions in " + nbPackages + " packages (" + nbRebuilt + " rebuilt over SREX)");
         }
 
 
