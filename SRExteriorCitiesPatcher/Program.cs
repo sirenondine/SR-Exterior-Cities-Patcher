@@ -108,8 +108,44 @@ namespace SRExteriorCitiesPatcher
 
 
         /**
-         * Replaces dialogue GetInWorldspace(<city worldspace>) conditions with GetInCurrentLoc(<city location>),
-         * as the city worldspaces are no longer used once their content lives in Tamriel
+         * Swaps GetInWorldspace(<city worldspace>) conditions for GetInCurrentLoc(<city location>) in place.
+         * Returns the number of conditions replaced.
+         */
+        private static int ReplaceWorldspaceConditions(IList<Condition> conditions, string recordLabel)
+        {
+            int nbReplaced = 0;
+
+            foreach (var condition in conditions)
+            {
+                var location = GetCityLocationForCondition(condition);
+                if (location is null || condition.Data is not IGetInWorldspaceConditionDataGetter oldData) continue;
+
+                // Keep the comparison, flags and run on settings, only swap the function and its parameter
+                var newData = new GetInCurrentLocConditionData()
+                {
+                    RunOnType = oldData.RunOnType,
+                    RunOnTypeIndex = oldData.RunOnTypeIndex,
+                    FirstUnusedStringParameter = oldData.FirstUnusedStringParameter,
+                    SecondUnusedIntParameter = oldData.SecondUnusedIntParameter,
+                    SecondUnusedStringParameter = oldData.SecondUnusedStringParameter,
+                };
+                newData.Reference.SetTo(oldData.Reference);
+                newData.Location.Link.SetTo(location.FormKey);
+
+                condition.Data = newData;
+                nbReplaced++;
+
+                if (Settings.debug)
+                    System.Console.WriteLine("     " + recordLabel + ": GetInWorldspace " + oldData.WorldspaceOrList.Link.FormKey + " -> GetInCurrentLoc " + location.FormKey);
+            }
+
+            return nbReplaced;
+        }
+
+
+        /**
+         * Replaces GetInWorldspace(<city worldspace>) conditions on dialogue responses and AI packages with
+         * GetInCurrentLoc(<city location>), as the city worldspaces are no longer used once their content lives in Tamriel
          */
         internal static void FixWorldspaceConditions(IPatcherState<ISkyrimMod, ISkyrimModGetter> state, ILinkCache cache)
         {
@@ -122,33 +158,41 @@ namespace SRExteriorCitiesPatcher
 
                 var info = infoContext.GetOrAddAsOverride(state.PatchMod);
                 nbInfos++;
-
-                foreach (var condition in info.Conditions)
-                {
-                    var location = GetCityLocationForCondition(condition);
-                    if (location is null || condition.Data is not IGetInWorldspaceConditionDataGetter oldData) continue;
-
-                    // Keep the comparison, flags and run on settings, only swap the function and its parameter
-                    var newData = new GetInCurrentLocConditionData()
-                    {
-                        RunOnType = oldData.RunOnType,
-                        RunOnTypeIndex = oldData.RunOnTypeIndex,
-                        FirstUnusedStringParameter = oldData.FirstUnusedStringParameter,
-                        SecondUnusedIntParameter = oldData.SecondUnusedIntParameter,
-                        SecondUnusedStringParameter = oldData.SecondUnusedStringParameter,
-                    };
-                    newData.Reference.SetTo(oldData.Reference);
-                    newData.Location.Link.SetTo(location.FormKey);
-
-                    condition.Data = newData;
-                    nbConditions++;
-
-                    if (Settings.debug)
-                        System.Console.WriteLine("     INFO " + info.FormKey + ": GetInWorldspace " + oldData.WorldspaceOrList.Link.FormKey + " -> GetInCurrentLoc " + location.FormKey);
-                }
+                nbConditions += ReplaceWorldspaceConditions(info.Conditions, "INFO " + info.FormKey);
             }
 
             System.Console.WriteLine("Replaced " + nbConditions + " GetInWorldspace conditions in " + nbInfos + " dialogue responses");
+
+            nbConditions = 0;
+            int nbPackages = 0;
+
+            // Some plugins ship packages Mutagen can't parse (e.g. a PKCU count mismatch), which would abort a
+            // whole-load-order enumeration, so collect the FormKeys from the record headers and read each one on its own
+            HashSet<FormKey> packageKeys = new();
+            foreach (var listing in state.LoadOrder.PriorityOrder)
+            {
+                if (listing.Mod is null) continue;
+                packageKeys.UnionWith(listing.Mod.Packages.FormKeys);
+            }
+
+            foreach (var formKey in packageKeys)
+            {
+                try
+                {
+                    if (!state.LinkCache.TryResolveContext<IPackage, IPackageGetter>(formKey, out var packageContext)) continue;
+                    if (!packageContext.Record.Conditions.Any(c => GetCityLocationForCondition(c) is not null)) continue;
+
+                    var package = packageContext.GetOrAddAsOverride(state.PatchMod);
+                    nbPackages++;
+                    nbConditions += ReplaceWorldspaceConditions(package.Conditions, "PACK " + package.FormKey + " (" + package.EditorID + ")");
+                }
+                catch (Exception ex)
+                {
+                    System.Console.WriteLine("     Skipped unreadable package " + formKey + ": " + ex.Message);
+                }
+            }
+
+            System.Console.WriteLine("Replaced " + nbConditions + " GetInWorldspace conditions in " + nbPackages + " packages");
         }
 
 
